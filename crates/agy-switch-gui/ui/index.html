@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agy-switch — Antigravity 离线多端账号切换</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">⇄</div>
+        <div>
+          <h1>agy-switch</h1>
+          <p class="subtitle">Windows Host · Antigravity IDE 2.6.0+ · WSL2 统一事务切换</p>
+        </div>
+      </div>
+      <div class="topbar-badges">
+        <span class="pill pill-safe" title="工具本身绝不发起任何外部网络请求">● 全离线 · 零网络请求</span>
+        <span class="pill pill-neutral" id="badge-helper">WSL Helper: 检测中</span>
+        <button class="btn btn-ghost btn-sm" id="btn-refresh" title="刷新本地状态与进程">↻ 刷新</button>
+      </div>
+    </header>
+
+    <!-- Alerts (Incomplete Switch / Login Stash) -->
+    <section id="alerts-area" class="alerts-area hidden"></section>
+
+    <!-- Main 2-Column Content -->
+    <main class="main-grid">
+      <!-- Left Column: Active Hero + Accounts -->
+      <div class="col-left">
+        <section class="card hero-card">
+          <div class="hero-top">
+            <div>
+              <span class="label-eyebrow">当前 Windows 凭据槽位 (gemini:antigravity)</span>
+              <h2 id="active-account-title" class="hero-title">读取中...</h2>
+              <p id="active-account-meta" class="hero-meta">DPAPI 加密 Vault</p>
+            </div>
+            <div class="hero-actions">
+              <button class="btn btn-primary" id="btn-open-add">+ 添加账号</button>
+              <button class="btn btn-secondary" id="btn-import-current">导入当前登录</button>
+              <button class="btn btn-secondary" id="btn-refresh-quota" title="仅调用本地官方 agy -p /usage --output-format json">刷新当前额度</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card accounts-card">
+          <div class="card-header">
+            <div>
+              <h3>Account Vault</h3>
+              <span class="muted" id="vault-count-label">0 个已收录账号</span>
+            </div>
+            <span class="muted-small">加密存储于 DPAPI</span>
+          </div>
+          <div id="accounts-list" class="accounts-list">
+            <div class="empty-state">加载中...</div>
+          </div>
+        </section>
+
+        <section class="card receipt-card" id="receipt-section">
+          <div class="card-header">
+            <h3>最近操作回执</h3>
+            <button class="btn btn-ghost btn-xs" id="btn-clear-receipt">清空</button>
+          </div>
+          <pre id="receipt-output" class="receipt-pre">尚未执行切换或探测操作。</pre>
+        </section>
+      </div>
+
+      <!-- Right Column: Three-Target Adapters -->
+      <div class="col-right">
+        <!-- Adapter 1: Windows Host & Desktop 2.0 -->
+        <section class="card adapter-card">
+          <div class="card-header">
+            <h3>1. Windows 宿主机 (Desktop 2.0 &amp; agy)</h3>
+            <span class="status-dot" id="dot-host"></span>
+          </div>
+          <div class="kv-list" id="host-info"></div>
+          <div class="toggle-row">
+            <label class="switch-label">
+              <input type="checkbox" id="opt-restart-desktop" />
+              <span>切号时自动重启正在运行的 Antigravity 2.0 桌面端</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- Adapter 2: Windows IDE 2.6.0+ -->
+        <section class="card adapter-card">
+          <div class="card-header">
+            <h3>2. Antigravity IDE 2.6.0+</h3>
+            <span class="pill pill-neutral" id="ide-count-pill">0 窗口</span>
+          </div>
+          <div class="toggle-row">
+            <label class="switch-label">
+              <input type="checkbox" id="cfg-manage-ide" />
+              <span>切号时优雅关闭 IDE 与 agy --hub，并按原参数恢复窗口</span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <label class="switch-label">
+              <input type="checkbox" id="opt-force-ide" />
+              <span>优雅关闭超时时强制终止残留 IDE 进程</span>
+            </label>
+          </div>
+          <div id="ide-processes-list" class="sub-list"></div>
+        </section>
+
+        <!-- Adapter 3: WSL2 Bridge -->
+        <section class="card adapter-card">
+          <div class="card-header">
+            <h3>3. WSL2 桥接同步</h3>
+            <button class="btn btn-secondary btn-xs" id="btn-wsl-sync-all">立即同步已选</button>
+          </div>
+          <div class="toggle-row">
+            <label class="switch-label">
+              <input type="checkbox" id="cfg-sync-wsl" />
+              <span>切号时同步更新已选 WSL 发行版 (stdin 管道)</span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <label class="switch-label">
+              <input type="checkbox" id="cfg-auto-ide-wsl" />
+              <span>自动包含 IDE 当前连接的 --remote wsl+ 发行版</span>
+            </label>
+          </div>
+          <div id="wsl-distros-list" class="wsl-list"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: Add Account -->
+  <div class="modal-backdrop hidden" id="modal-add">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>添加新账号（拉起官方客户端登录）</h3>
+        <button class="btn-icon" data-close-modal="modal-add">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          将先备份当前槽位凭据（防止丢号），清空槽位后拉起官方客户端由你完成 Google OAuth，登录完成后自动收录进 DPAPI Vault。
+        </p>
+        <label class="field">
+          <span>别名（可选，例如 work / personal）</span>
+          <input type="text" id="add-alias" placeholder="留空则使用邮箱显示" />
+        </label>
+        <label class="field">
+          <span>拉起方式</span>
+          <select id="add-launcher">
+            <option value="agy">官方 agy.exe 终端登录（推荐）</option>
+            <option value="desktop">官方 Antigravity.exe 桌面端登录</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>轮询等待超时（秒）</span>
+          <input type="number" id="add-timeout" value="300" min="30" max="900" />
+        </label>
+        <label class="switch-label">
+          <input type="checkbox" id="add-sync-wsl" checked />
+          <span>收录完成后同步写入已选 WSL 发行版</span>
+        </label>
+        <label class="switch-label">
+          <input type="checkbox" id="add-capture-quota" />
+          <span>收录完成后调用官方 agy /usage 记录初始额度快照</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="modal-add">取消</button>
+        <button class="btn btn-primary" id="btn-confirm-add">开始登录并等待收录</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: WSL Init -->
+  <div class="modal-backdrop hidden" id="modal-wsl-init">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="wsl-init-title">初始化 WSL 无头 Keyring</h3>
+        <button class="btn-icon" data-close-modal="modal-wsl-init">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          WSL2 默认没有自动解锁的 Secret Service（org.freedesktop.secrets）。推荐安装轻量级 <code>pass-secret-service</code> 并配置 systemd user unit。
+        </p>
+        <label class="field">
+          <span>Secret Service 后端方案</span>
+          <select id="wsl-init-backend">
+            <option value="pass">pass + pass-secret-service（推荐，最轻量）</option>
+            <option value="gnome">gnome-keyring-daemon（无密码解锁）</option>
+          </select>
+        </label>
+        <label class="switch-label">
+          <input type="checkbox" id="wsl-init-install" />
+          <span>若缺少 apt 依赖包，尝试在 WSL 内运行 sudo apt-get install（需免密 sudo 或手动执行）</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="modal-wsl-init">取消</button>
+        <button class="btn btn-primary" id="btn-confirm-wsl-init">执行检查与初始化</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Alias / Prompt -->
+  <div class="modal-backdrop hidden" id="modal-alias">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h3 id="alias-modal-title">设置账号别名</h3>
+        <button class="btn-icon" data-close-modal="modal-alias">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>别名（留空则清除别名）</span>
+          <input type="text" id="alias-input" placeholder="例如 work、personal" />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="modal-alias">取消</button>
+        <button class="btn btn-primary" id="btn-confirm-alias">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Busy Overlay & Toasts -->
+  <div id="busy-banner" class="busy-banner hidden">
+    <span class="spinner"></span>
+    <span id="busy-text">处理中...</span>
+  </div>
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

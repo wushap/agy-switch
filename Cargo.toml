@@ -4,6 +4,7 @@ members = [
     "crates/agy-switch-protocol",
     "crates/agy-switch-core",
     "crates/agy-switch-cli",
+    "crates/agy-switch-gui",
 ]
 # agy-switch-helper is a Linux-only crate built inside WSL2 (or via cross-compilation)
 # and embedded into agy-switch-core at build time.

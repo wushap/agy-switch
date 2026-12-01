@@ -15,6 +15,7 @@ Offline, zero-network transactional account switcher for:
 - `crates/agy-switch-protocol`: Pure-Rust shared credential schema, offline JWT/identity computation, 2560-byte Windows blob trimming, and WSL helper IPC types.
 - `crates/agy-switch-core`: Reusable core library (ready for both CLI and a future Tauri desktop tray GUI) containing DPAPI Account Vault, Windows Host Adapter, Windows IDE 2.6.0+ Adapter, WSL2 Bridge Adapter, and `SwitchOrchestrator`.
 - `crates/agy-switch-cli`: Full-featured `agy-switch.exe` CLI.
+- `crates/agy-switch-gui`: Native Tauri v2 desktop & Windows system tray app (`agy-switch-gui.exe`, zero Node bundler required at build time).
 - `crates/agy-switch-helper`: Standalone Linux binary embedded into `agy-switch-core` and auto-deployed to `~/.local/bin/agy-switch-helper` inside WSL2.
 
 ## Building
@@ -23,9 +24,13 @@ Offline, zero-network transactional account switcher for:
 # 1. Build the Linux WSL2 helper inside WSL and place it into assets/
 .\scripts\build-wsl-helper.ps1
 
-# 2. Build the Windows workspace (automatically embeds the Linux helper)
-cargo build --release
+# 2. Build the entire Windows workspace (CLI + Tauri v2 GUI, automatically embedding the Linux helper)
+cargo build --release --workspace
 ```
+
+Outputs:
+- CLI: `target\release\agy-switch.exe`
+- Desktop + System Tray GUI: `target\release\agy-switch-gui.exe`
 
 ## Quick Usage
 
