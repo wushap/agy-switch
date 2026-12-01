@@ -1,0 +1,6 @@
+/target
+/crates/agy-switch-helper/target
+/assets/agy-switch-helper-linux-*
+*.bak
+*.tmp
+.DS_Store

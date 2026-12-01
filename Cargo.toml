@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/agy-switch-protocol",
+    "crates/agy-switch-core",
+    "crates/agy-switch-cli",
+]
+# agy-switch-helper is a Linux-only crate built inside WSL2 (or via cross-compilation)
+# and embedded into agy-switch-core at build time.
+exclude = [
+    "crates/agy-switch-helper",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["agy-switch contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+agy-switch-protocol = { path = "crates/agy-switch-protocol" }
+agy-switch-core = { path = "crates/agy-switch-core" }
