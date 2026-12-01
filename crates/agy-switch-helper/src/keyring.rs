@@ -198,6 +198,9 @@ async fn read_with_service(ss: &SecretService<'_>) -> HelperReadResult {
             for item in items {
                 if let Ok(secret) = item.get_secret().await {
                     if let Ok(payload) = CredentialPayload::from_json_bytes(&secret) {
+                        if !payload.has_auth_tokens() {
+                            continue;
+                        }
                         return HelperReadResult {
                             found: true,
                             source_collection: Some(name),

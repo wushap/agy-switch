@@ -50,6 +50,12 @@ pub enum CoreError {
     #[error("login polling timed out after {timeout_secs}s")]
     LoginTimeout { timeout_secs: u64 },
 
+    #[error("subprocess '{command}' timed out after {timeout_secs}s")]
+    ProcessTimeout { command: String, timeout_secs: u64 },
+
+    #[error("another agy-switch process holds the vault lock (timed out after {timeout_secs}s)")]
+    LockBusy { timeout_secs: u64 },
+
     #[error("switch transaction interrupted: {0}")]
     SwitchIncomplete(String),
 

@@ -1,7 +1,7 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use agy_switch_protocol::{
     sha256_hex, CredentialPayload, HelperApplyRequest, HelperApplyResult, HelperClearRequest,
@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
 use crate::error::{CoreError, Result};
+use crate::process_util::{run_command_with_timeout, TimedOutput};
+
+const WSL_DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
+const WSL_DEPLOY_TIMEOUT: Duration = Duration::from_secs(45);
+const WSL_INIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[cfg(has_embedded_wsl_helper_x86_64)]
 const EMBEDDED_HELPER_X86_64: Option<&[u8]> =
@@ -164,32 +169,27 @@ impl WslBridgeAdapter {
             "set -e; dir=\"$HOME/.local/bin\"; mkdir -p \"$dir\"; tmp=$(mktemp \"$dir/.agy-switch-helper.XXXXXX\"); cat > \"$tmp\"; chmod 0700 \"$tmp\"; mv -f \"$tmp\" \"$HOME/{WSL_HELPER_REL_PATH}\""
         );
 
-        let mut child = Command::new("wsl.exe")
-            .env("WSL_UTF8", "1")
-            .args(["-d", distro, "-e", "sh", "-c", &install_script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CoreError::Wsl {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.env("WSL_UTF8", "1")
+            .args(["-d", distro, "-e", "sh", "-c", &install_script]);
+
+        let output = run_command_with_timeout(
+            &mut cmd,
+            Some(&helper_bytes),
+            WSL_DEPLOY_TIMEOUT,
+            &format!("wsl deploy helper ({distro})"),
+        )
+        .map_err(|e| match e {
+            CoreError::ProcessTimeout { .. } => e,
+            other => CoreError::Wsl {
                 distro: distro.to_string(),
-                message: format!("failed to spawn wsl.exe for helper deploy: {e}"),
-            })?;
-
-        let write_err = if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&helper_bytes).err()
-        } else {
-            None
-        };
-
-        let output = child.wait_with_output().map_err(|e| CoreError::Wsl {
-            distro: distro.to_string(),
-            message: format!("helper deploy wait failed: {e}"),
+                message: format!("helper deploy failed: {other}"),
+            },
         })?;
 
-        if write_err.is_some() || !output.status.success() {
+        if output.write_err.is_some() || !output.status.success() {
             let stderr = decode_wsl_output(&output.stderr);
-            let detail = match write_err {
+            let detail = match output.write_err {
                 Some(e) if !stderr.trim().is_empty() => format!("{e}; stderr={}", stderr.trim()),
                 Some(e) => e.to_string(),
                 None => stderr.trim().to_string(),
@@ -344,7 +344,7 @@ impl WslBridgeAdapter {
             WslKeyringBackend::GnomeKeyring => build_gnome_keyring_init_script(install_packages),
         };
 
-        let out = run_wsl_raw(&["-d", distro, "-e", "bash", "-lc", &script])?;
+        let out = run_wsl_raw_with_timeout(&["-d", distro, "-e", "bash", "-lc", &script], WSL_INIT_TIMEOUT)?;
         let log = format!(
             "{}\n{}",
             decode_wsl_output(&out.stdout),
@@ -378,40 +378,27 @@ impl WslBridgeAdapter {
         stdin_payload: Option<&[u8]>,
     ) -> Result<(String, String, bool)> {
         let exec_cmd = format!("exec \"$HOME/{WSL_HELPER_REL_PATH}\" {subcommand}");
-        let mut child = Command::new("wsl.exe")
-            .env("WSL_UTF8", "1")
-            .args(["-d", distro, "-e", "sh", "-c", &exec_cmd])
-            .stdin(if stdin_payload.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CoreError::Wsl {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.env("WSL_UTF8", "1")
+            .args(["-d", distro, "-e", "sh", "-c", &exec_cmd]);
+
+        let output = run_command_with_timeout(
+            &mut cmd,
+            stdin_payload,
+            WSL_DEFAULT_TIMEOUT,
+            &format!("wsl helper {subcommand} ({distro})"),
+        )
+        .map_err(|e| match e {
+            CoreError::ProcessTimeout { .. } => e,
+            other => CoreError::Wsl {
                 distro: distro.to_string(),
-                message: format!("failed to spawn wsl.exe for helper '{subcommand}': {e}"),
-            })?;
-
-        let write_err = if let Some(bytes) = stdin_payload {
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(bytes).err()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let output = child.wait_with_output().map_err(|e| CoreError::Wsl {
-            distro: distro.to_string(),
-            message: format!("helper '{subcommand}' wait failed: {e}"),
+                message: format!("helper '{subcommand}' failed: {other}"),
+            },
         })?;
 
         let stdout = decode_wsl_output(&output.stdout);
         let stderr = decode_wsl_output(&output.stderr);
-        if let Some(e) = write_err {
+        if let Some(e) = output.write_err {
             return Err(CoreError::Wsl {
                 distro: distro.to_string(),
                 message: format!(
@@ -563,15 +550,22 @@ echo "gnome-keyring-daemon initialized"
     )
 }
 
-fn run_wsl_raw(args: &[&str]) -> Result<std::process::Output> {
-    Command::new("wsl.exe")
-        .env("WSL_UTF8", "1")
-        .args(args)
-        .output()
-        .map_err(|e| CoreError::Wsl {
-            distro: "*".into(),
-            message: format!("failed to execute wsl.exe {:?}: {e}", args),
-        })
+fn run_wsl_raw(args: &[&str]) -> Result<TimedOutput> {
+    run_wsl_raw_with_timeout(args, WSL_DEFAULT_TIMEOUT)
+}
+
+fn run_wsl_raw_with_timeout(args: &[&str], timeout: Duration) -> Result<TimedOutput> {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.env("WSL_UTF8", "1").args(args);
+    run_command_with_timeout(&mut cmd, None, timeout, &format!("wsl.exe {:?}", args)).map_err(|e| {
+        match e {
+            CoreError::ProcessTimeout { .. } => e,
+            other => CoreError::Wsl {
+                distro: "*".into(),
+                message: format!("failed to execute wsl.exe {:?}: {other}", args),
+            },
+        }
+    })
 }
 
 fn normalize_arch(raw: &str) -> &str {

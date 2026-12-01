@@ -86,7 +86,13 @@ pub struct AccountVault {
     pub active_account_id: Option<String>,
     pub accounts: BTreeMap<String, AccountRecord>,
     pub switch_incomplete: Option<SwitchIncompleteMarker>,
-    pub login_stash: Option<LoginStash>,
+    /// Multi-slot stash keyed by canonical account ID so multiple unrecognized accounts
+    /// (across consecutive switches or divergent Windows/WSL states) never overwrite each other.
+    #[serde(default)]
+    pub login_stashes: BTreeMap<String, LoginStash>,
+    /// Legacy single-slot stash kept only for seamless backward-compatible deserialization.
+    #[serde(default, skip_serializing, rename = "login_stash")]
+    legacy_login_stash: Option<LoginStash>,
 }
 
 impl Default for AccountVault {
@@ -96,7 +102,8 @@ impl Default for AccountVault {
             active_account_id: None,
             accounts: BTreeMap::new(),
             switch_incomplete: None,
-            login_stash: None,
+            login_stashes: BTreeMap::new(),
+            legacy_login_stash: None,
         }
     }
 }
@@ -132,7 +139,8 @@ impl VaultStore {
             return Ok(AccountVault::default());
         }
         let plaintext = dpapi::unprotect(&ciphertext)?;
-        let vault: AccountVault = serde_json::from_slice(&plaintext)?;
+        let mut vault: AccountVault = serde_json::from_slice(&plaintext)?;
+        vault.migrate_legacy_stash();
         Ok(vault)
     }
 
@@ -314,20 +322,159 @@ impl AccountVault {
         }
     }
 
-    /// Stash an unrecognized active credential so it is never lost on switch/add.
+    /// Migrate legacy single-slot `login_stash` field (if present in older vault files)
+    /// into the multi-slot `login_stashes` map.
+    pub fn migrate_legacy_stash(&mut self) {
+        if let Some(old) = self.legacy_login_stash.take() {
+            let key = old.identity.id.clone();
+            self.login_stashes.entry(key).or_insert(old);
+        }
+    }
+
+    /// Stash an unrecognized active credential keyed by canonical account ID so consecutive
+    /// switches or divergent Windows/WSL logins never overwrite previous backups.
     pub fn stash_unrecognized(
         &mut self,
         payload: CredentialPayload,
         source: impl Into<String>,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let identity = payload.compute_identity()?;
-        self.login_stash = Some(LoginStash {
-            stashed_at: Utc::now(),
-            source: source.into(),
-            identity,
-            payload,
-        });
-        Ok(())
+        let source_str = source.into();
+        let existing_key = self.find_matching_stash_id(&identity, &payload);
+        let key = existing_key.unwrap_or_else(|| identity.id.clone());
+
+        if let Some(existing) = self.login_stashes.get_mut(&key) {
+            let merged = if payload.is_fresher_than(&existing.payload)
+                || existing.payload.refresh_token() != payload.refresh_token()
+            {
+                existing.payload.merge_fresher(&payload)
+            } else {
+                payload.merge_fresher(&existing.payload)
+            };
+            existing.payload = merged;
+            existing.stashed_at = Utc::now();
+            existing.source = source_str;
+            if existing.identity.email.is_none() {
+                existing.identity.email = identity.email;
+            }
+            if existing.identity.sub.is_none() {
+                existing.identity.sub = identity.sub;
+            }
+        } else {
+            self.login_stashes.insert(
+                key.clone(),
+                LoginStash {
+                    stashed_at: Utc::now(),
+                    source: source_str,
+                    identity,
+                    payload,
+                },
+            );
+        }
+
+        Ok(key)
+    }
+
+    pub fn find_matching_stash_id(
+        &self,
+        identity: &AccountIdentity,
+        payload: &CredentialPayload,
+    ) -> Option<String> {
+        if self.login_stashes.contains_key(&identity.id) {
+            return Some(identity.id.clone());
+        }
+        if let Some(sub) = identity.sub.as_deref() {
+            if let Some((id, _)) = self
+                .login_stashes
+                .iter()
+                .find(|(_, s)| s.identity.sub.as_deref() == Some(sub))
+            {
+                return Some(id.clone());
+            }
+        }
+        if let Some(rt) = payload.refresh_token() {
+            if let Some((id, _)) = self
+                .login_stashes
+                .iter()
+                .find(|(_, s)| s.payload.refresh_token() == Some(rt))
+            {
+                return Some(id.clone());
+            }
+        }
+        if let Some(email) = identity.email.as_deref() {
+            if let Some((id, _)) = self
+                .login_stashes
+                .iter()
+                .find(|(_, s)| s.identity.email.as_deref() == Some(email))
+            {
+                return Some(id.clone());
+            }
+        }
+        None
+    }
+
+    /// Resolve a stashed account by optional selector (exact ID, email, or unique prefix).
+    /// When `selector` is `None`: returns the sole stash if 1 exists, or an ambiguity error if >1.
+    pub fn resolve_stash_id(&self, selector: Option<&str>) -> Result<String> {
+        if self.login_stashes.is_empty() {
+            return Err(CoreError::AccountNotFound(
+                "login_stashes is empty".to_string(),
+            ));
+        }
+
+        let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+            if self.login_stashes.len() == 1 {
+                return Ok(self.login_stashes.keys().next().unwrap().clone());
+            }
+            return Err(CoreError::AmbiguousAccount {
+                selector: "<unspecified stash>".to_string(),
+                matches: self
+                    .login_stashes
+                    .values()
+                    .map(|s| {
+                        s.identity
+                            .email
+                            .clone()
+                            .unwrap_or_else(|| s.identity.id.clone())
+                    })
+                    .collect(),
+            });
+        };
+
+        if self.login_stashes.contains_key(raw) {
+            return Ok(raw.to_string());
+        }
+
+        let needle = raw.to_lowercase();
+        let matches: Vec<&LoginStash> = self
+            .login_stashes
+            .values()
+            .filter(|s| {
+                s.identity.id.to_lowercase().starts_with(&needle)
+                    || s.identity
+                        .email
+                        .as_deref()
+                        .map(|e| e.to_lowercase().contains(&needle))
+                        .unwrap_or(false)
+            })
+            .collect();
+
+        match matches.len() {
+            0 => Err(CoreError::AccountNotFound(format!("stash '{raw}'"))),
+            1 => Ok(matches[0].identity.id.clone()),
+            _ => Err(CoreError::AmbiguousAccount {
+                selector: raw.to_string(),
+                matches: matches
+                    .iter()
+                    .map(|s| {
+                        s.identity
+                            .email
+                            .clone()
+                            .unwrap_or_else(|| s.identity.id.clone())
+                    })
+                    .collect(),
+            }),
+        }
     }
 
     pub fn remove_account(&mut self, selector: &str) -> Result<AccountRecord> {
@@ -449,5 +596,29 @@ mod tests {
                 .as_deref(),
             Some("personal")
         );
+    }
+
+    #[test]
+    fn multi_slot_login_stashes_preserve_distinct_accounts() {
+        let mut vault = AccountVault::default();
+        let s1 = CredentialPayload::from_json_str(
+            r#"{"access_token":"a1","refresh_token":"1//rt-untracked-1","id_token_email":"u1@example.com"}"#,
+        )
+        .unwrap();
+        let s2 = CredentialPayload::from_json_str(
+            r#"{"access_token":"a2","refresh_token":"1//rt-untracked-2","id_token_email":"u2@example.com"}"#,
+        )
+        .unwrap();
+
+        vault.stash_unrecognized(s1, "win_host").unwrap();
+        vault.stash_unrecognized(s2, "wsl:Ubuntu-24.04").unwrap();
+
+        assert_eq!(vault.login_stashes.len(), 2);
+        assert!(vault.resolve_stash_id(Some("u1@example.com")).is_ok());
+        assert!(vault.resolve_stash_id(Some("u2@example.com")).is_ok());
+        assert!(matches!(
+            vault.resolve_stash_id(None),
+            Err(CoreError::AmbiguousAccount { .. })
+        ));
     }
 }

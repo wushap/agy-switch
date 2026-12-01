@@ -83,11 +83,20 @@ impl WinHostAdapter {
     }
 
     /// Read current credential from Windows Credential Manager (`CredReadW`).
+    /// Returns `Ok(None)` if the slot is empty OR only contains tokenless `/logout`
+    /// metadata remnants (missing both `refresh_token` and `access_token`).
     pub fn read_current(&self) -> Result<Option<CredentialPayload>> {
         let Some(raw_bytes) = cred_read_raw(&self.target_name)? else {
             return Ok(None);
         };
         let payload = decode_credential_blob(&raw_bytes)?;
+        if !payload.has_auth_tokens() {
+            debug!(
+                target = %self.target_name,
+                "Ignoring tokenless credential remnant left after /logout"
+            );
+            return Ok(None);
+        }
         Ok(Some(payload))
     }
 
@@ -428,5 +437,11 @@ mod tests {
         assert!(cleared.credential_deleted);
         assert!(cleared.jetski_file_deleted);
         assert!(adapter.read_current().unwrap().is_none());
+
+        // Verify tokenless /logout remnant is treated as logged out (None)
+        let remnant = br#"{"id_token_email":"loggedout@example.com","writer_id":"agy-1.5"}"#;
+        cred_write_raw(&test_target, "antigravity", remnant).unwrap();
+        assert!(adapter.read_current().unwrap().is_none());
+        let _ = cred_delete_raw(&test_target);
     }
 }

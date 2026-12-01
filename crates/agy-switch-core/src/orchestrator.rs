@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agy_switch_protocol::{AccountIdentity, CredentialPayload, HelperApplyResult};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
@@ -19,9 +19,12 @@ use crate::agy_cli::{
 };
 use crate::config::{data_dir, AppConfig};
 use crate::error::{CoreError, Result};
+use crate::lock::CrossProcessLock;
 use crate::vault::{
-    AccountRecord, LoginStash, QuotaSnapshot, SwitchIncompleteMarker, VaultStore,
+    AccountRecord, AccountVault, LoginStash, QuotaSnapshot, SwitchIncompleteMarker, VaultStore,
 };
+
+const VAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Options controlling a transactional account switch.
 #[derive(Debug, Clone)]
@@ -84,7 +87,7 @@ pub struct AccountSummary {
     pub is_active: bool,
     pub has_id_token: bool,
     pub expiry_epoch_ms: Option<i64>,
-    pub last_switched_at: Option<chrono::DateTime<Utc>>,
+    pub last_switched_at: Option<DateTime<Utc>>,
     pub quota_snapshot: Option<QuotaSnapshot>,
 }
 
@@ -104,7 +107,27 @@ impl AccountSummary {
     }
 }
 
-/// Full local status snapshot for CLI `status` and future Tauri UI dashboard.
+/// Summary view of a stashed unrecognized account (never exposes secrets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginStashSummary {
+    pub id: String,
+    pub email: Option<String>,
+    pub source: String,
+    pub stashed_at: DateTime<Utc>,
+}
+
+impl From<&LoginStash> for LoginStashSummary {
+    fn from(s: &LoginStash) -> Self {
+        Self {
+            id: s.identity.id.clone(),
+            email: s.identity.email.clone(),
+            source: s.source.clone(),
+            stashed_at: s.stashed_at,
+        }
+    }
+}
+
+/// Full local status snapshot for CLI `status` and Tauri UI dashboard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatus {
     pub data_dir: PathBuf,
@@ -112,8 +135,7 @@ pub struct SystemStatus {
     pub active_vault_id: Option<String>,
     pub accounts: Vec<AccountSummary>,
     pub switch_incomplete: Option<SwitchIncompleteMarker>,
-    pub has_login_stash: bool,
-    pub login_stash_email: Option<String>,
+    pub login_stashes: Vec<LoginStashSummary>,
     pub processes: ProcessInspection,
     pub wsl_distros: Vec<WslDistroInfo>,
     pub configured_wsl_distros: Vec<String>,
@@ -137,8 +159,8 @@ pub struct WslDistroSyncOutcome {
 pub struct SwitchReport {
     pub target_account_id: String,
     pub target_label: String,
-    pub harvested_updated_account: Option<String>,
-    pub stashed_unrecognized_account: Option<String>,
+    pub harvested_updated_accounts: Vec<String>,
+    pub stashed_unrecognized_accounts: Vec<String>,
     pub host_report: WinHostApplyReport,
     pub ide_shutdown: Option<IdeShutdownReport>,
     pub ide_relaunch: Option<IdeRelaunchReport>,
@@ -157,7 +179,7 @@ pub struct AddAccountReport {
     pub wsl_outcomes: Vec<WslDistroSyncOutcome>,
 }
 
-/// Central transactional orchestrator shared by the CLI and future Tauri GUI/tray app.
+/// Central transactional orchestrator shared by the CLI and Tauri GUI/tray app.
 pub struct SwitchOrchestrator {
     data_dir: PathBuf,
     vault_store: VaultStore,
@@ -189,6 +211,10 @@ impl SwitchOrchestrator {
         })
     }
 
+    fn acquire_lock(&self) -> Result<CrossProcessLock> {
+        CrossProcessLock::acquire(&self.data_dir, VAULT_LOCK_TIMEOUT)
+    }
+
     pub fn config(&self) -> &AppConfig {
         &self.config
     }
@@ -198,6 +224,7 @@ impl SwitchOrchestrator {
     }
 
     pub fn save_config(&self) -> Result<()> {
+        let _lock = self.acquire_lock()?;
         self.config.save_to_dir(&self.data_dir)
     }
 
@@ -235,6 +262,12 @@ impl SwitchOrchestrator {
             .map(|r| AccountSummary::from_record(r, matched_active_id.as_deref()))
             .collect();
 
+        let login_stashes: Vec<LoginStashSummary> = vault
+            .login_stashes
+            .values()
+            .map(LoginStashSummary::from)
+            .collect();
+
         let processes = self.win_ide.inspect_processes().unwrap_or_default();
         let wsl_distros = self.wsl_bridge.list_user_distros().unwrap_or_default();
 
@@ -244,11 +277,7 @@ impl SwitchOrchestrator {
             active_vault_id: matched_active_id,
             accounts,
             switch_incomplete: vault.switch_incomplete,
-            has_login_stash: vault.login_stash.is_some(),
-            login_stash_email: vault
-                .login_stash
-                .as_ref()
-                .and_then(|s| s.identity.email.clone()),
+            login_stashes,
             processes,
             wsl_distros,
             configured_wsl_distros: self.config.wsl_distros.clone(),
@@ -267,6 +296,7 @@ impl SwitchOrchestrator {
 
     /// Import the currently logged-in Windows Credential Manager account into the DPAPI Vault.
     pub fn import_current(&self, alias: Option<String>) -> Result<AccountSummary> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
         let host_payload = self
             .win_host
@@ -286,10 +316,13 @@ impl SwitchOrchestrator {
 
     /// Rename / set alias for a vaulted account.
     pub fn set_alias(&self, selector: &str, alias: Option<String>) -> Result<AccountSummary> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
         let id = vault.resolve_selector(selector)?.id.clone();
         if let Some(rec) = vault.accounts.get_mut(&id) {
-            rec.alias = alias.filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string());
+            rec.alias = alias
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string());
             rec.updated_at = Utc::now();
         }
         let active_id = vault.active_account_id.clone();
@@ -300,6 +333,7 @@ impl SwitchOrchestrator {
 
     /// Remove an account from the encrypted Vault.
     pub fn remove_account(&self, selector: &str) -> Result<AccountSummary> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
         let removed = vault.remove_account(selector)?;
         self.vault_store.save(&vault)?;
@@ -309,6 +343,7 @@ impl SwitchOrchestrator {
     /// Refresh quota snapshot for the currently logged-in account using ONLY official local
     /// `agy -p /usage --output-format json`.
     pub fn refresh_active_quota(&self) -> Result<(AccountSummary, QuotaSnapshot)> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
         let current_payload = self
             .win_host
@@ -334,12 +369,13 @@ impl SwitchOrchestrator {
     }
 
     /// Add a new account by:
-    /// 1. Harvesting/preserving the current account (updating Vault or backing up to `login_stash`).
+    /// 1. Harvesting/preserving the current account (updating Vault or backing up to `login_stashes`).
     /// 2. Clearing the active Windows credential slot.
     /// 3. Launching official `agy.exe` (or `Antigravity.exe`) for native Google OAuth login.
-    /// 4. Polling `CredReadW` until the new credential lands, then enrolling it into the DPAPI Vault.
-    /// If login times out or fails, automatically restores the previous credential.
+    /// 4. Polling `CredReadW` until the new credential lands, or exiting early if `agy.exe` closes.
+    /// If login is cancelled or times out, automatically restores the previous credential.
     pub fn add_account(&self, opts: AddAccountOptions) -> Result<AddAccountReport> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
         let previous_payload = self.win_host.read_current()?;
         let mut stashed_previous = None;
@@ -356,7 +392,7 @@ impl SwitchOrchestrator {
                     .unwrap_or_else(|| prev_ident.id.clone());
                 vault.stash_unrecognized(prev.clone(), "win_host_before_add")?;
                 stashed_previous = Some(label);
-                info!("Stashed unrecognized active account in login_stash before login");
+                info!("Stashed unrecognized active account in login_stashes before login");
             }
             self.vault_store.save(&vault)?;
         }
@@ -368,7 +404,6 @@ impl SwitchOrchestrator {
         let (exe_path, mut child) = match spawn_official_login(&self.config, opts.launcher) {
             Ok(pair) => pair,
             Err(e) => {
-                // Restore previous credential so user isn't left logged out
                 if let Some(ref prev) = previous_payload {
                     let _ = self.win_host.apply(prev);
                 }
@@ -382,29 +417,56 @@ impl SwitchOrchestrator {
             "Waiting for official client OAuth login to populate Windows Credential Manager..."
         );
 
-        // Poll CredReadW until a valid credential appears
+        // Poll CredReadW until a valid credential appears or `agy.exe` exits early.
         let deadline = Instant::now() + Duration::from_secs(opts.timeout_secs.max(15));
         let mut acquired: Option<CredentialPayload> = None;
+        let mut exited_early = false;
 
         while Instant::now() < deadline {
             if let Ok(Some(cred)) = self.win_host.read_current() {
-                if cred.refresh_token().is_some() || cred.access_token().is_some() {
+                if cred.has_auth_tokens() {
                     acquired = Some(cred);
                     break;
                 }
             }
+
+            // Only treat child exit as early cancel for `AgyCli`; DesktopApp (Electron) may exit
+            // immediately if forwarding to an already-running single-instance process.
+            if opts.launcher == LoginLauncher::AgyCli {
+                if let Ok(Some(_exit_status)) = child.try_wait() {
+                    // Brief grace read in case `agy.exe` wrote the credential right before exiting.
+                    thread::sleep(Duration::from_millis(250));
+                    if let Ok(Some(cred)) = self.win_host.read_current() {
+                        if cred.has_auth_tokens() {
+                            acquired = Some(cred);
+                            break;
+                        }
+                    }
+                    exited_early = true;
+                    break;
+                }
+            }
+
             thread::sleep(Duration::from_secs(1));
         }
 
         let _ = child.try_wait();
 
         let Some(new_payload) = acquired else {
-            warn!("Official login polling timed out; restoring previous credential if present");
+            if exited_early {
+                warn!("Official agy.exe exited before login completed; restoring previous credential");
+            } else {
+                warn!("Official login polling timed out; restoring previous credential if present");
+            }
             if let Some(ref prev) = previous_payload {
                 let _ = self.win_host.apply(prev);
             }
-            return Err(CoreError::LoginTimeout {
-                timeout_secs: opts.timeout_secs,
+            return Err(if exited_early {
+                CoreError::Cancelled
+            } else {
+                CoreError::LoginTimeout {
+                    timeout_secs: opts.timeout_secs,
+                }
             });
         };
 
@@ -458,6 +520,7 @@ impl SwitchOrchestrator {
     /// Execute the unified transactional switch across Windows Host, Antigravity IDE 2.6.0+,
     /// and selected WSL2 distributions.
     pub fn switch_account(&self, selector: &str, opts: SwitchOptions) -> Result<SwitchReport> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
         let mut warnings = Vec::new();
 
@@ -481,8 +544,8 @@ impl SwitchOrchestrator {
         };
 
         // Step 1: Harvest current credentials from Windows Host + target WSL distros,
-        // preferring the freshest access_token/expiry so renewed tokens are never lost.
-        let (harvested_updated_account, stashed_unrecognized_account) =
+        // grouping by account identity so divergent Windows & WSL accounts are BOTH preserved!
+        let (harvested_updated_accounts, stashed_unrecognized_accounts) =
             self.harvest_current_credentials(&mut vault, &target_wsl_distros, &mut warnings)?;
 
         let target_record = vault
@@ -583,8 +646,8 @@ impl SwitchOrchestrator {
         Ok(SwitchReport {
             target_account_id: target_id,
             target_label,
-            harvested_updated_account,
-            stashed_unrecognized_account,
+            harvested_updated_accounts,
+            stashed_unrecognized_accounts,
             host_report,
             ide_shutdown,
             ide_relaunch,
@@ -598,10 +661,10 @@ impl SwitchOrchestrator {
 
     /// Sync the currently active Windows credential directly to WSL distros without switching.
     pub fn sync_wsl_now(&self, explicit_distros: &[String]) -> Result<Vec<WslDistroSyncOutcome>> {
+        let _lock = self.acquire_lock()?;
         let vault = self.vault_store.load()?;
         let payload = if let Some(ref active_id) = vault.active_account_id {
             if let Some(rec) = vault.accounts.get(active_id) {
-                // Prefer fresher host credential if same account, merged with vault metadata
                 match self.win_host.read_current()? {
                     Some(host)
                         if host.refresh_token() == rec.keyring_payload.refresh_token()
@@ -644,22 +707,33 @@ impl SwitchOrchestrator {
         Ok(outcomes)
     }
 
-    /// Recover an incomplete switch transaction (re-apply target account) or promote a stashed login.
+    /// Recover an incomplete switch transaction (re-apply target account).
     pub fn recover_incomplete_switch(&self) -> Result<Option<SwitchReport>> {
-        let vault = self.vault_store.load()?;
-        let Some(marker) = vault.switch_incomplete else {
-            return Ok(None);
+        let target_id = {
+            let _lock = self.acquire_lock()?;
+            let vault = self.vault_store.load()?;
+            match vault.switch_incomplete {
+                Some(marker) => marker.target_account_id,
+                None => return Ok(None),
+            }
         };
-        let report = self.switch_account(&marker.target_account_id, SwitchOptions::default())?;
+        let report = self.switch_account(&target_id, SwitchOptions::default())?;
         Ok(Some(report))
     }
 
-    /// Promote the backup in `login_stash` into the Vault as a first-class account.
-    pub fn promote_login_stash(&self, alias: Option<String>) -> Result<AccountSummary> {
+    /// Promote a stashed unrecognized account from `login_stashes` into the Vault.
+    pub fn promote_login_stash(
+        &self,
+        selector: Option<&str>,
+        alias: Option<String>,
+    ) -> Result<AccountSummary> {
+        let _lock = self.acquire_lock()?;
         let mut vault = self.vault_store.load()?;
-        let stash: LoginStash = vault.login_stash.take().ok_or_else(|| {
-            CoreError::AccountNotFound("login_stash is empty".to_string())
-        })?;
+        let stash_key = vault.resolve_stash_id(selector)?;
+        let stash = vault
+            .login_stashes
+            .remove(&stash_key)
+            .ok_or_else(|| CoreError::AccountNotFound(format!("stash '{stash_key}'")))?;
         let id = {
             let rec = vault.upsert_credential(stash.payload, alias)?;
             rec.id.clone()
@@ -700,21 +774,25 @@ impl SwitchOrchestrator {
 
     fn harvest_current_credentials(
         &self,
-        vault: &mut crate::vault::AccountVault,
+        vault: &mut AccountVault,
         wsl_distros: &[String],
         warnings: &mut Vec<String>,
-    ) -> Result<(Option<String>, Option<String>)> {
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let mut candidates: Vec<(String, CredentialPayload)> = Vec::new();
 
         if let Some(host_cred) = self.win_host.read_current()? {
-            candidates.push(("win_host".to_string(), host_cred));
+            if host_cred.has_auth_tokens() {
+                candidates.push(("win_host".to_string(), host_cred));
+            }
         }
 
         for distro in wsl_distros {
             match self.wsl_bridge.read(distro) {
                 Ok(read_res) if read_res.found => {
                     if let Some(payload) = read_res.payload {
-                        candidates.push((format!("wsl:{distro}"), payload));
+                        if payload.has_auth_tokens() {
+                            candidates.push((format!("wsl:{distro}"), payload));
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -726,37 +804,143 @@ impl SwitchOrchestrator {
             }
         }
 
-        if candidates.is_empty() {
-            return Ok((None, None));
-        }
+        harvest_candidates_into_vault(vault, candidates)
+    }
+}
 
-        // Pick the freshest candidate per identity (preferring newer access_token / expiry)
-        let mut best_source = candidates[0].0.clone();
-        let mut best_payload = candidates[0].1.clone();
-        for (src, cand) in candidates.into_iter().skip(1) {
-            let same_account = cand.refresh_token().is_some()
-                && cand.refresh_token() == best_payload.refresh_token()
-                || (cand.email().is_some() && cand.email() == best_payload.email());
-            if same_account && cand.is_fresher_than(&best_payload) {
-                best_payload = best_payload.merge_fresher(&cand);
-                best_source = src;
-            }
-        }
+/// Group harvested credentials from Windows Host and all WSL distros by account identity,
+/// merge fresher tokens within each account group, and preserve EVERY distinct account
+/// (updating vaulted accounts and stashing unrecognized accounts into `login_stashes`).
+fn harvest_candidates_into_vault(
+    vault: &mut AccountVault,
+    candidates: Vec<(String, CredentialPayload)>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    struct GroupedCandidate {
+        identity: AccountIdentity,
+        payload: CredentialPayload,
+        source: String,
+    }
 
-        let ident = match best_payload.compute_identity() {
-            Ok(id) => id,
-            Err(_) => return Ok((None, None)),
+    let mut groups: Vec<GroupedCandidate> = Vec::new();
+
+    for (src, payload) in candidates {
+        if !payload.has_auth_tokens() {
+            continue;
+        }
+        let Ok(ident) = payload.compute_identity() else {
+            continue;
         };
 
-        if let Some(existing_id) = vault.find_matching_id(&ident, &best_payload) {
-            let _ = vault.upsert_credential(best_payload, None);
-            info!(id = %existing_id, source = %best_source, "Harvested fresher token into vault");
-            Ok((Some(existing_id), None))
+        let matching_idx = groups.iter().position(|g| {
+            g.identity.id == ident.id
+                || (g.identity.sub.is_some() && g.identity.sub == ident.sub)
+                || (g.payload.refresh_token().is_some()
+                    && g.payload.refresh_token() == payload.refresh_token())
+                || (g.identity.email.is_some() && g.identity.email == ident.email)
+        });
+
+        if let Some(idx) = matching_idx {
+            let group = &mut groups[idx];
+            if payload.is_fresher_than(&group.payload) {
+                group.payload = group.payload.merge_fresher(&payload);
+                group.source = src;
+            } else {
+                group.payload = payload.merge_fresher(&group.payload);
+            }
+            if group.identity.email.is_none() {
+                group.identity.email = ident.email;
+            }
+            if group.identity.sub.is_none() {
+                group.identity.sub = ident.sub;
+            }
         } else {
-            let label = ident.email.clone().unwrap_or_else(|| ident.id.clone());
-            vault.stash_unrecognized(best_payload, best_source)?;
-            info!(account = %label, "Stashed unrecognized current credential in login_stash");
-            Ok((None, Some(label)))
+            groups.push(GroupedCandidate {
+                identity: ident,
+                payload,
+                source: src,
+            });
         }
+    }
+
+    let mut updated_accounts = Vec::new();
+    let mut stashed_accounts = Vec::new();
+
+    for group in groups {
+        if let Some(existing_id) = vault.find_matching_id(&group.identity, &group.payload) {
+            let _ = vault.upsert_credential(group.payload, None);
+            info!(
+                id = %existing_id,
+                source = %group.source,
+                "Harvested fresher token into vault"
+            );
+            updated_accounts.push(existing_id);
+        } else {
+            let label = group
+                .identity
+                .email
+                .clone()
+                .unwrap_or_else(|| group.identity.id.clone());
+            vault.stash_unrecognized(group.payload, group.source)?;
+            info!(account = %label, "Stashed unrecognized current credential in login_stashes");
+            stashed_accounts.push(label);
+        }
+    }
+
+    Ok((updated_accounts, stashed_accounts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harvest_preserves_distinct_accounts_across_windows_and_wsl() {
+        let mut vault = AccountVault::default();
+
+        // Pre-enroll account A in vault with an older access token
+        let acct_a_old = CredentialPayload::from_json_str(
+            r#"{"access_token":"old-a","refresh_token":"1//rt-a","id_token_email":"a@example.com","expiry_date":1700000000000}"#,
+        )
+        .unwrap();
+        vault
+            .upsert_credential(acct_a_old, Some("acct-a".to_string()))
+            .unwrap();
+
+        // Simulate Windows having refreshed token for A, while WSL has an unrecognized account B,
+        // and a second WSL distro has another unrecognized account C!
+        let acct_a_new = CredentialPayload::from_json_str(
+            r#"{"access_token":"new-a","refresh_token":"1//rt-a","id_token_email":"a@example.com","expiry_date":1800000000000}"#,
+        )
+        .unwrap();
+        let acct_b_untracked = CredentialPayload::from_json_str(
+            r#"{"access_token":"tok-b","refresh_token":"1//rt-b","id_token_email":"b@example.com","expiry_date":1750000000000}"#,
+        )
+        .unwrap();
+        let acct_c_untracked = CredentialPayload::from_json_str(
+            r#"{"access_token":"tok-c","refresh_token":"1//rt-c","id_token_email":"c@example.com","expiry_date":1760000000000}"#,
+        )
+        .unwrap();
+
+        let (updated, stashed) = harvest_candidates_into_vault(
+            &mut vault,
+            vec![
+                ("win_host".to_string(), acct_a_new),
+                ("wsl:Ubuntu-24.04".to_string(), acct_b_untracked),
+                ("wsl:Debian".to_string(), acct_c_untracked),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(updated.len(), 1);
+        assert_eq!(stashed.len(), 2);
+        assert_eq!(vault.login_stashes.len(), 2);
+
+        // Verify Account A's token was refreshed in the vault
+        let rec_a = vault.resolve_selector("acct-a").unwrap();
+        assert_eq!(rec_a.keyring_payload.access_token(), Some("new-a"));
+
+        // Verify BOTH B and C were preserved in multi-slot login_stashes
+        assert!(vault.resolve_stash_id(Some("b@example.com")).is_ok());
+        assert!(vault.resolve_stash_id(Some("c@example.com")).is_ok());
     }
 }

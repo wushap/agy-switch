@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,10 @@ use tracing::{debug, info};
 
 use crate::config::AppConfig;
 use crate::error::{CoreError, Result};
+use crate::process_util::run_command_with_timeout;
 use crate::vault::QuotaSnapshot;
+
+const QUOTA_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -33,6 +37,14 @@ pub fn find_agy_exe(config: &AppConfig) -> Option<PathBuf> {
         }
     }
 
+    // Check %LOCALAPPDATA%\agy\bin\agy.exe (official install.ps1 default path)
+    if let Some(local) = dirs::data_local_dir() {
+        let candidate = local.join("agy").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
     // Check %APPDATA%\Antigravity\bin\agy.exe
     if let Some(cfg_dir) = dirs::config_dir() {
         let candidate = cfg_dir.join("Antigravity").join("bin").join("agy.exe");
@@ -41,8 +53,15 @@ pub fn find_agy_exe(config: &AppConfig) -> Option<PathBuf> {
         }
     }
 
-    // Check PATH
-    find_in_path("agy.exe").or_else(|| find_in_path("agy"))
+    // Check PATH (on Windows strictly look for `agy.exe` to avoid non-exe shims/remnants)
+    #[cfg(windows)]
+    {
+        find_in_path("agy.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        find_in_path("agy")
+    }
 }
 
 /// Locate official `Antigravity.exe` (2.0 Desktop) on Windows.
@@ -95,10 +114,14 @@ pub fn fetch_quota_via_official_agy(config: &AppConfig) -> Result<QuotaSnapshot>
     })?;
 
     debug!(exe = %agy.display(), "Invoking official `agy -p /usage --output-format json`");
-    let output = Command::new(&agy)
-        .args(["-p", "/usage", "--output-format", "json"])
-        .stdin(Stdio::null())
-        .output()?;
+    let mut cmd = Command::new(&agy);
+    cmd.args(["-p", "/usage", "--output-format", "json"]);
+    let output = run_command_with_timeout(
+        &mut cmd,
+        None,
+        QUOTA_CMD_TIMEOUT,
+        "agy -p /usage --output-format json",
+    )?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -139,7 +162,14 @@ pub fn spawn_official_login(config: &AppConfig, launcher: LoginLauncher) -> Resu
                 )
             })?;
             info!(exe = %exe.display(), "Launching official agy.exe for native OAuth login");
-            let child = Command::new(&exe).spawn()?;
+            let mut cmd = Command::new(&exe);
+            // Ensure an interactive console window opens even when launched from the GUI app.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(crate::process_util::CREATE_NEW_CONSOLE);
+            }
+            let child = cmd.spawn()?;
             Ok((exe, child))
         }
         LoginLauncher::DesktopApp => {

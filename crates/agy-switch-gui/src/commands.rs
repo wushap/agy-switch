@@ -296,12 +296,14 @@ pub async fn recover_incomplete_switch(
 pub async fn promote_login_stash(
     app: AppHandle,
     lock: State<'_, OpLock>,
+    selector: Option<String>,
     alias: Option<String>,
 ) -> Result<AccountSummary, String> {
     let _guard = lock.0.lock().await;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let orch = SwitchOrchestrator::open_default().map_err(|e| e.to_string())?;
-        orch.promote_login_stash(alias).map_err(|e| e.to_string())
+        orch.promote_login_stash(selector.as_deref(), alias)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("task join error: {e}"))??;

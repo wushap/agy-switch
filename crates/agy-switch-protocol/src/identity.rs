@@ -103,6 +103,13 @@ impl CredentialPayload {
             .filter(|s| !s.is_empty())
     }
 
+    /// Returns `true` if this credential contains at least one usable auth token
+    /// (`refresh_token` or `access_token`). Filters out tokenless metadata remnants
+    /// left behind by `agy 1.5 /logout`.
+    pub fn has_auth_tokens(&self) -> bool {
+        self.refresh_token().is_some() || self.access_token().is_some()
+    }
+
     pub fn id_token(&self) -> Option<&str> {
         self.fields
             .get("id_token")
@@ -448,5 +455,20 @@ mod tests {
 
         assert!(newer.is_fresher_than(&older));
         assert!(!older.is_fresher_than(&newer));
+    }
+
+    #[test]
+    fn tokenless_logout_remnant_is_detected() {
+        let remnant = CredentialPayload::from_json_str(
+            r#"{"id_token_email":"user@example.com","writer_id":"agy-cli-1.5"}"#,
+        )
+        .unwrap();
+        assert!(!remnant.has_auth_tokens());
+
+        let valid = CredentialPayload::from_json_str(
+            r#"{"refresh_token":"1//rt","id_token_email":"user@example.com"}"#,
+        )
+        .unwrap();
+        assert!(valid.has_auth_tokens());
     }
 }

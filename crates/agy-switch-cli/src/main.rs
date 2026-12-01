@@ -123,13 +123,17 @@ enum Commands {
         action: WslCommands,
     },
 
-    /// Recover an incomplete switch transaction or promote a stashed login from `login_stash`
+    /// Recover an incomplete switch transaction or promote a stashed login from `login_stashes`
     Recover {
-        /// Promote the stashed unrecognized account into the vault instead of retrying an incomplete switch
+        /// Promote a stashed unrecognized account into the vault instead of retrying an incomplete switch
         #[arg(long)]
         promote_stash: bool,
 
-        /// Alias to assign when promoting `login_stash`
+        /// Optional stash selector (ID, email, or prefix) when multiple stashes exist
+        #[arg(long)]
+        stash: Option<String>,
+
+        /// Alias to assign when promoting a stashed account
         #[arg(short, long)]
         alias: Option<String>,
     },
@@ -261,11 +265,20 @@ fn main() -> Result<()> {
                         marker.target_account_id, marker.started_at
                     );
                 }
-                if st.has_login_stash {
+                if !st.login_stashes.is_empty() {
                     println!(
-                        "[!] login_stash contains unrecognized account: {}",
-                        st.login_stash_email.as_deref().unwrap_or("<unknown>")
+                        "[!] login_stashes contains {} unrecognized account backup(s):",
+                        st.login_stashes.len()
                     );
+                    for s in &st.login_stashes {
+                        println!(
+                            "    - {} [{}] (source={}, at={})",
+                            s.email.as_deref().unwrap_or("<unknown>"),
+                            s.id,
+                            s.source,
+                            s.stashed_at
+                        );
+                    }
                 }
                 println!("\nVault accounts ({}):", st.accounts.len());
                 print_accounts(&st.accounts);
@@ -418,8 +431,11 @@ fn main() -> Result<()> {
                 if report.desktop_running_warning {
                     println!("  [Notice] Antigravity 2.0 Desktop is running — restart it (or pass --restart-desktop) to pick up the new account.");
                 }
-                if let Some(ref stashed) = report.stashed_unrecognized_account {
-                    println!("  [Notice] Unrecognized previous account backed up to login_stash: {stashed}");
+                if !report.stashed_unrecognized_accounts.is_empty() {
+                    println!(
+                        "  [Notice] Unrecognized previous account(s) backed up to login_stashes: {}",
+                        report.stashed_unrecognized_accounts.join(", ")
+                    );
                 }
                 for warn in &report.warnings {
                     println!("  [Warning] {warn}");
@@ -603,14 +619,15 @@ fn main() -> Result<()> {
         },
         Commands::Recover {
             promote_stash,
+            stash,
             alias,
         } => {
             if promote_stash {
-                let acc = orch.promote_login_stash(alias)?;
+                let acc = orch.promote_login_stash(stash.as_deref(), alias)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&acc)?);
                 } else {
-                    println!("Promoted login_stash into vault: {} [{}]", acc.label, acc.id);
+                    println!("Promoted stashed account into vault: {} [{}]", acc.label, acc.id);
                 }
             } else {
                 let rep = orch.recover_incomplete_switch()?;

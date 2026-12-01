@@ -150,15 +150,18 @@ function renderAlerts(status) {
     `);
   }
 
-  if (status.has_login_stash) {
-    parts.push(`
-      <div class="alert-banner">
-        <div>
-          <strong>login_stash 存在未收录账号备份</strong> — ${escapeHtml(status.login_stash_email || "未知邮箱")}，可随时收录至 Vault 防止丢号。
+  if (status.login_stashes && status.login_stashes.length > 0) {
+    for (const s of status.login_stashes) {
+      const label = s.email || s.id;
+      parts.push(`
+        <div class="alert-banner">
+          <div>
+            <strong>login_stashes 备份</strong> — ${escapeHtml(label)}（来源: <code>${escapeHtml(s.source)}</code>，${escapeHtml(formatTime(s.stashed_at))}）
+          </div>
+          <button class="btn btn-secondary btn-xs" data-promote-stash="${escapeHtml(s.id)}">收录到 Vault</button>
         </div>
-        <button class="btn btn-secondary btn-xs" id="btn-promote-stash">收录到 Vault</button>
-      </div>
-    `);
+      `);
+    }
   }
 
   if (parts.length === 0) {
@@ -174,16 +177,15 @@ function renderAlerts(status) {
   if (recBtn) {
     recBtn.addEventListener("click", handleRecoverSwitch);
   }
-  const stashBtn = document.getElementById("btn-promote-stash");
-  if (stashBtn) {
-    stashBtn.addEventListener("click", () => {
+  area.querySelectorAll("[data-promote-stash]").forEach((btn) => {
+    btn.addEventListener("click", () => {
       state.aliasMode = "promote_stash";
-      state.aliasTarget = null;
-      document.getElementById("alias-modal-title").textContent = "收录 login_stash 到 Vault";
+      state.aliasTarget = btn.dataset.promoteStash;
+      document.getElementById("alias-modal-title").textContent = "收录 Stash 备份到 Vault";
       document.getElementById("alias-input").value = "";
       openModal("modal-alias");
     });
-  }
+  });
 }
 
 function renderAccounts(status) {
@@ -407,8 +409,11 @@ async function handleSaveAlias() {
   try {
     setBusy(true, "正在更新 DPAPI Vault...");
     if (state.aliasMode === "promote_stash") {
-      const acc = await invoke("promote_login_stash", { alias: val });
-      setReceipt("已收录 login_stash", acc);
+      const acc = await invoke("promote_login_stash", {
+        selector: state.aliasTarget || null,
+        alias: val,
+      });
+      setReceipt("已收录 Stash 备份", acc);
       toast(`已收录 ${acc.label}`, "ok");
     } else if (state.aliasTarget) {
       const acc = await invoke("set_alias", {
