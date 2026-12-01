@@ -114,6 +114,26 @@ impl WinIdeAdapter {
         let procs = enumerate_processes()?;
         let mut out = ProcessInspection::default();
 
+        // Pre-collect all IDE & Desktop PIDs so child processes spawned by an IDE/Desktop
+        // process (renderer, gpu, tsserver, typingsInstaller, extension workers) are reliably excluded.
+        let mut ide_pid_set = BTreeSet::new();
+        let mut desktop_pid_set = BTreeSet::new();
+        for p in &procs {
+            let file_name = p
+                .exe_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if file_name == "antigravity ide.exe" || file_name == "antigravity.exe" {
+                if Self::is_ide_executable(&p.exe_path) {
+                    ide_pid_set.insert(p.pid);
+                } else {
+                    desktop_pid_set.insert(p.pid);
+                }
+            }
+        }
+
         for proc_info in procs {
             let file_name = proc_info
                 .exe_path
@@ -136,11 +156,12 @@ impl WinIdeAdapter {
 
             // 2. Detect Antigravity IDE vs Antigravity 2.0 Desktop
             if file_name == "antigravity ide.exe" || file_name == "antigravity.exe" {
-                let is_electron_child = is_electron_child_process(&proc_info.command_line);
+                let is_child_by_flag = is_electron_child_process(&proc_info.command_line);
 
                 if Self::is_ide_executable(&proc_info.exe_path) {
                     out.ide_all_pids.push(proc_info.pid);
-                    if !is_electron_child {
+                    let is_child_by_parent = ide_pid_set.contains(&proc_info.parent_pid);
+                    if !is_child_by_flag && !is_child_by_parent {
                         let parsed = parse_ide_command_line(&proc_info.command_line);
                         out.ide_instances.push(CapturedIdeInstance {
                             pid: proc_info.pid,
@@ -150,11 +171,14 @@ impl WinIdeAdapter {
                             wsl_distro: parsed.wsl_distro,
                         });
                     }
-                } else if !is_electron_child {
-                    out.desktop_instances.push(RunningDesktopProcess {
-                        pid: proc_info.pid,
-                        exe_path: proc_info.exe_path,
-                    });
+                } else {
+                    let is_child_by_parent = desktop_pid_set.contains(&proc_info.parent_pid);
+                    if !is_child_by_flag && !is_child_by_parent {
+                        out.desktop_instances.push(RunningDesktopProcess {
+                            pid: proc_info.pid,
+                            exe_path: proc_info.exe_path,
+                        });
+                    }
                 }
             }
         }
@@ -317,6 +341,7 @@ impl WinIdeAdapter {
 #[derive(Debug, Clone)]
 struct RawProcessInfo {
     pid: u32,
+    parent_pid: u32,
     exe_path: PathBuf,
     command_line: String,
 }
@@ -341,10 +366,14 @@ fn is_electron_child_process(cmd: &str) -> bool {
         t.starts_with("--type=")
             || t == "--type"
             || t == "--node-ipc"
+            || t == "--useNodeIpc"
             || t == "--ms-enable-electron-run-as-node"
             || t.starts_with("--clientProcessId=")
             || t.starts_with("--inspect-port=")
             || t.starts_with("--crash-reporter-id=")
+            || t.starts_with("--max-old-space-size=")
+            || t.ends_with("tsserver.js")
+            || t.ends_with("typingsInstaller.js")
     })
 }
 
@@ -564,7 +593,7 @@ fn enumerate_processes() -> Result<Vec<RawProcessInfo>> {
         let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
 
         if name == "antigravity ide.exe" || name == "antigravity.exe" || name == "agy.exe" {
-            candidate_pids.push(entry.th32ProcessID);
+            candidate_pids.push((entry.th32ProcessID, entry.th32ParentProcessID));
         }
 
         ok = unsafe { Process32NextW(snapshot, &mut entry) };
@@ -574,11 +603,12 @@ fn enumerate_processes() -> Result<Vec<RawProcessInfo>> {
     }
 
     let mut results = Vec::new();
-    for pid in candidate_pids {
+    for (pid, parent_pid) in candidate_pids {
         if let Some(exe_path) = query_process_image_path(pid) {
             let command_line = query_process_command_line(pid).unwrap_or_default();
             results.push(RawProcessInfo {
                 pid,
+                parent_pid,
                 exe_path,
                 command_line,
             });

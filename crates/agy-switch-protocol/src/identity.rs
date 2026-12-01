@@ -87,43 +87,58 @@ impl CredentialPayload {
             .map_err(|e| ProtocolError::InvalidJson(e.to_string()))
     }
 
+    fn nested_token_obj(&self) -> Option<&Map<String, Value>> {
+        self.fields.get("token").and_then(Value::as_object)
+    }
+
+    fn lookup_str_field(&self, keys: &[&str]) -> Option<&str> {
+        for &k in keys {
+            if let Some(s) = self
+                .fields
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s);
+            }
+        }
+        if let Some(tok) = self.nested_token_obj() {
+            for &k in keys {
+                if let Some(s) = tok
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
     pub fn refresh_token(&self) -> Option<&str> {
-        self.fields
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        self.lookup_str_field(&["refresh_token", "refreshToken"])
     }
 
     pub fn access_token(&self) -> Option<&str> {
-        self.fields
-            .get("access_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        self.lookup_str_field(&["access_token", "accessToken"])
     }
 
     /// Returns `true` if this credential contains at least one usable auth token
-    /// (`refresh_token` or `access_token`). Filters out tokenless metadata remnants
-    /// left behind by `agy 1.5 /logout`.
+    /// (`refresh_token` or `access_token`, either top-level or nested under `token`).
+    /// Filters out tokenless metadata remnants left behind by `agy 1.5 /logout`.
     pub fn has_auth_tokens(&self) -> bool {
         self.refresh_token().is_some() || self.access_token().is_some()
     }
 
     pub fn id_token(&self) -> Option<&str> {
-        self.fields
-            .get("id_token")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        self.lookup_str_field(&["id_token", "idToken"])
     }
 
     pub fn id_token_email(&self) -> Option<&str> {
-        self.fields
-            .get("id_token_email")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        self.lookup_str_field(&["id_token_email", "idTokenEmail"])
     }
 
     pub fn decoded_jwt_claims(&self) -> Option<JwtClaims> {
@@ -160,12 +175,23 @@ impl CredentialPayload {
             .filter(|s| !s.is_empty())
     }
 
-    /// Best-effort extraction of access token expiration time in Unix epoch milliseconds.
+    /// Best-effort extraction of access token expiration time in Unix epoch milliseconds
+    /// (supports both top-level fields and nested `token.*` fields).
     pub fn expiry_epoch_ms(&self) -> Option<i64> {
-        for key in ["expiry_date", "expires_at", "expiry", "exp"] {
+        let keys = ["expiry_date", "expires_at", "expiry", "exp"];
+        for key in keys {
             if let Some(val) = self.fields.get(key) {
                 if let Some(ms) = parse_timestamp_ms(val) {
                     return Some(ms);
+                }
+            }
+        }
+        if let Some(tok) = self.nested_token_obj() {
+            for key in keys {
+                if let Some(val) = tok.get(key) {
+                    if let Some(ms) = parse_timestamp_ms(val) {
+                        return Some(ms);
+                    }
                 }
             }
         }
@@ -241,6 +267,11 @@ impl CredentialPayload {
         let mut trimmed = self.clone();
         let preserved_email = self.email();
         trimmed.fields.remove("id_token");
+        trimmed.fields.remove("idToken");
+        if let Some(Value::Object(ref mut tok)) = trimmed.fields.get_mut("token") {
+            tok.remove("id_token");
+            tok.remove("idToken");
+        }
         if let Some(email) = preserved_email {
             trimmed
                 .fields
@@ -455,6 +486,34 @@ mod tests {
 
         assert!(newer.is_fresher_than(&older));
         assert!(!older.is_fresher_than(&newer));
+    }
+
+    #[test]
+    fn nested_token_object_schema_works_end_to_end() {
+        let raw = serde_json::json!({
+            "token": {
+                "access_token": "ya29.nested-access",
+                "token_type": "Bearer",
+                "refresh_token": "1//nested-refresh",
+                "expiry": "2026-12-01T19:00:00.123456789Z",
+                "expires_in": 3599
+            },
+            "auth_method": "oauth",
+            "id_token_email": "User@Gmail.com",
+            "writer_id": "writer-123"
+        })
+        .to_string();
+
+        let payload = CredentialPayload::from_json_str(&raw).unwrap();
+        assert!(payload.has_auth_tokens());
+        assert_eq!(payload.access_token(), Some("ya29.nested-access"));
+        assert_eq!(payload.refresh_token(), Some("1//nested-refresh"));
+        assert_eq!(payload.email().as_deref(), Some("user@gmail.com"));
+        assert!(payload.expiry_epoch_ms().is_some());
+
+        let ident = payload.compute_identity().unwrap();
+        assert_eq!(ident.source, IdentitySource::RefreshToken);
+        assert!(ident.id.starts_with("rt:"));
     }
 
     #[test]
